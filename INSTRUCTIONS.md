@@ -10,7 +10,9 @@ the format specified at the bottom, and report back.
 
 ---
 
-## Goal
+## Part 1 — Baseline protocol (M3-comparable)
+
+### Goal
 
 On the local GPU, measure **steady-state single-frame inference latency**
 for two models at fixed input sizes:
@@ -25,7 +27,7 @@ first 20 iterations of a 200-iteration trace.
 
 ---
 
-## Why the protocol is the way it is
+### Why the protocol is the way it is
 
 These choices are deliberate. Do not change them — the M3 numbers were
 measured the same way and a deviation breaks the comparison.
@@ -49,7 +51,7 @@ measured the same way and a deviation breaks the comparison.
 
 ---
 
-## Pre-flight
+### Pre-flight
 
 ```bash
 python3 -c "import torch; print('torch', torch.__version__); \
@@ -72,305 +74,7 @@ imports from it. `open_clip_torch>=2.20` works.
 
 ---
 
-## Files to create
-
-Write these two files verbatim. They auto-detect `cuda` (preferred) or
-`mps`, otherwise exit.
-
-### `latency_trace.py` — CLIP ViT-L/14 trace
-
-```python
-#!/usr/bin/env python3
-"""Per-iteration CLIP ViT-L/14 vision-encoder forward latency trace."""
-
-import sys
-
-if "--help" in sys.argv or "-h" in sys.argv:
-    print("""usage: latency_trace.py [options]
-
-options:
-  --iterations N   total iterations (default: 200)
-  --cutoff N       iters dropped for steady-state stats (default: 20)
-  --resolution N   input size, multiple of 14 (default: 224)
-  --batch N        batch size (default: 1)
-  --half           use FP16
-  --device D       cuda | mps | auto (default: auto)
-  --outdir PATH    output directory (default: ./trace_clip)
-  --no-show        save plot without opening window
-  -h, --help       show this help and exit
-""")
-    sys.exit(0)
-
-import argparse
-import time
-from pathlib import Path
-
-import matplotlib.pyplot as plt
-import numpy as np
-import open_clip
-import seaborn as sns
-import torch
-
-
-def pick_device(name: str) -> str:
-    if name != "auto":
-        return name
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    raise SystemExit("no GPU available (cuda or mps)")
-
-
-def sync(device: str) -> None:
-    if device == "cuda":
-        torch.cuda.synchronize()
-    elif device == "mps":
-        torch.mps.synchronize()
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--iterations", type=int, default=200)
-    p.add_argument("--cutoff", type=int, default=20)
-    p.add_argument("--resolution", type=int, default=224)
-    p.add_argument("--batch", type=int, default=1)
-    p.add_argument("--half", action="store_true")
-    p.add_argument("--device", default="auto")
-    p.add_argument("--outdir", type=Path, default=Path("trace_clip"))
-    p.add_argument("--no-show", action="store_true")
-    args = p.parse_args()
-    args.outdir.mkdir(parents=True, exist_ok=True)
-
-    device = pick_device(args.device)
-    print(f"device: {device}  half: {args.half}  batch: {args.batch}"
-          f"  resolution: {args.resolution}", flush=True)
-    if device == "cuda":
-        print(f"  cuda device: {torch.cuda.get_device_name(0)}", flush=True)
-
-    print("loading ViT-L-14 (openai)...", flush=True)
-    t0 = time.perf_counter()
-    model, _, _ = open_clip.create_model_and_transforms(
-        "ViT-L-14", pretrained="openai", force_image_size=args.resolution,
-    )
-    visual = model.visual.to(device).eval()
-    if args.half:
-        visual = visual.half()
-    print(f"loaded in {time.perf_counter() - t0:.1f}s", flush=True)
-
-    dtype = torch.float16 if args.half else torch.float32
-    x = torch.rand(args.batch, 3, args.resolution, args.resolution,
-                   dtype=dtype, device=device)
-
-    lats: list[float] = []
-    with torch.inference_mode():
-        for i in range(args.iterations):
-            sync(device)
-            t = time.perf_counter()
-            visual(x)
-            sync(device)
-            dt_ms = (time.perf_counter() - t) * 1000.0
-            lats.append(dt_ms)
-            if i < 5 or i in (9, 19, 49, 99, 199):
-                print(f"  iter {i+1:3d}: {dt_ms:7.2f} ms", flush=True)
-
-    arr = np.asarray(lats)
-    steady = arr[args.cutoff:]
-    print(f"\n--- summary ({args.iterations} iters, cutoff={args.cutoff}) ---")
-    print(f"  iter 1            : {arr[0]:7.2f} ms")
-    print(f"  iter 2            : {arr[1]:7.2f} ms")
-    print(f"  steady-state min  : {steady.min():7.2f} ms")
-    print(f"  steady-state mean : {steady.mean():7.2f} ms  ({len(steady)} iters)")
-    print(f"  steady-state median: {np.median(steady):7.2f} ms")
-    print(f"  steady-state p95  : {np.percentile(steady, 95):7.2f} ms")
-    print(f"  steady-state std  : {steady.std():7.2f} ms")
-    print(f"  first-frame extra : {arr[0] - steady.mean():+7.2f} ms"
-          f"  ({(arr[0]/steady.mean() - 1)*100:+5.1f}%)")
-
-    plt.rcParams["font.family"] = "Helvetica"
-    sns.set_palette("deep")
-    palette = sns.color_palette("deep")
-    fig, ax = plt.subplots(figsize=(9, 5))
-    iters = np.arange(1, len(arr) + 1)
-    ax.plot(iters, arr, color=palette[0], linewidth=1.2,
-            marker="o", markersize=3, label="per-iter latency")
-    ax.axvline(args.cutoff + 0.5, color=palette[3], linestyle="--",
-               linewidth=1.2, label=f"steady-state cutoff = {args.cutoff}")
-    ax.axhline(steady.mean(), color=palette[2], linestyle=":",
-               linewidth=1.5, label=f"steady mean = {steady.mean():.2f} ms")
-    ax.set_xlabel("Iteration")
-    ax.set_ylabel("Forward latency (ms)")
-    dtype_str = "fp16" if args.half else "fp32"
-    ax.set_title(
-        f"CLIP ViT-L/14 @ {args.resolution}px {dtype_str} batch={args.batch}"
-        f" — per-iteration trace on {device.upper()}"
-    )
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(args.outdir / "latency_trace.png", dpi=150)
-    np.savetxt(args.outdir / "latency_trace.csv", arr, fmt="%.4f",
-               header="latency_ms_per_iter", comments="")
-    print(f"\nwrote: {args.outdir}/latency_trace.png and .csv")
-    if not args.no_show:
-        plt.show()
-
-
-if __name__ == "__main__":
-    main()
-```
-
-### `yolo_trace.py` — YOLOv5x trace
-
-```python
-#!/usr/bin/env python3
-"""Per-iteration YOLOv5x forward latency trace at fixed rectangular input."""
-
-import sys
-
-if "--help" in sys.argv or "-h" in sys.argv:
-    print("""usage: yolo_trace.py [options]
-
-options:
-  --model NAME    yolov5 variant (default: yolov5x)
-  --height H      input height, multiple of 32 (default: 384)
-  --width W       input width,  multiple of 32 (default: 640)
-  --iterations N  total iterations (default: 200)
-  --cutoff N      iters dropped for steady-state stats (default: 20)
-  --half          use FP16
-  --device D      cuda | mps | auto (default: auto)
-  --outdir PATH   output directory (default: ./trace_yolo)
-  --no-show       save plot without opening window
-  -h, --help      show this help and exit
-""")
-    sys.exit(0)
-
-import argparse
-import time
-from pathlib import Path
-
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
-import torch
-
-
-def pick_device(name: str) -> str:
-    if name != "auto":
-        return name
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    raise SystemExit("no GPU available (cuda or mps)")
-
-
-def sync(device: str) -> None:
-    if device == "cuda":
-        torch.cuda.synchronize()
-    elif device == "mps":
-        torch.mps.synchronize()
-
-
-def main() -> None:
-    p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--model", default="yolov5x")
-    p.add_argument("--height", type=int, default=384)
-    p.add_argument("--width", type=int, default=640)
-    p.add_argument("--iterations", type=int, default=200)
-    p.add_argument("--cutoff", type=int, default=20)
-    p.add_argument("--half", action="store_true")
-    p.add_argument("--device", default="auto")
-    p.add_argument("--outdir", type=Path, default=Path("trace_yolo"))
-    p.add_argument("--no-show", action="store_true")
-    args = p.parse_args()
-    args.outdir.mkdir(parents=True, exist_ok=True)
-
-    for v, n in [(args.height, "height"), (args.width, "width")]:
-        if v % 32 != 0:
-            raise SystemExit(f"{n}={v} must be a multiple of 32")
-
-    device = pick_device(args.device)
-    print(f"device: {device}  half: {args.half}"
-          f"  input: {args.height}x{args.width}", flush=True)
-    if device == "cuda":
-        print(f"  cuda device: {torch.cuda.get_device_name(0)}", flush=True)
-
-    print(f"loading {args.model} (autoshape=False)...", flush=True)
-    t0 = time.perf_counter()
-    model = torch.hub.load(
-        "ultralytics/yolov5", args.model,
-        autoshape=False, pretrained=True, trust_repo=True,
-    )
-    model = model.to(device).eval()
-    if args.half:
-        model = model.half()
-    print(f"loaded in {time.perf_counter() - t0:.1f}s", flush=True)
-
-    dtype = torch.float16 if args.half else torch.float32
-    x = torch.rand(1, 3, args.height, args.width, dtype=dtype, device=device)
-
-    lats: list[float] = []
-    with torch.inference_mode():
-        for i in range(args.iterations):
-            sync(device)
-            t = time.perf_counter()
-            model(x)
-            sync(device)
-            dt_ms = (time.perf_counter() - t) * 1000.0
-            lats.append(dt_ms)
-            if i < 5 or i in (9, 19, 49, 99, 199):
-                print(f"  iter {i+1:3d}: {dt_ms:7.2f} ms", flush=True)
-
-    arr = np.asarray(lats)
-    steady = arr[args.cutoff:]
-    print(f"\n--- summary ({args.iterations} iters, cutoff={args.cutoff}) ---")
-    print(f"  iter 1            : {arr[0]:7.2f} ms")
-    print(f"  iter 2            : {arr[1]:7.2f} ms")
-    print(f"  steady-state min  : {steady.min():7.2f} ms")
-    print(f"  steady-state mean : {steady.mean():7.2f} ms  ({len(steady)} iters)")
-    print(f"  steady-state median: {np.median(steady):7.2f} ms")
-    print(f"  steady-state p95  : {np.percentile(steady, 95):7.2f} ms")
-    print(f"  steady-state std  : {steady.std():7.2f} ms")
-    print(f"  first-frame extra : {arr[0] - steady.mean():+7.2f} ms"
-          f"  ({(arr[0]/steady.mean() - 1)*100:+5.1f}%)")
-
-    plt.rcParams["font.family"] = "Helvetica"
-    sns.set_palette("deep")
-    palette = sns.color_palette("deep")
-    fig, ax = plt.subplots(figsize=(9, 5))
-    iters = np.arange(1, len(arr) + 1)
-    ax.plot(iters, arr, color=palette[0], linewidth=1.2,
-            marker="o", markersize=3, label="per-iter latency")
-    ax.axvline(args.cutoff + 0.5, color=palette[3], linestyle="--",
-               linewidth=1.2, label=f"steady-state cutoff = {args.cutoff}")
-    ax.axhline(steady.mean(), color=palette[2], linestyle=":",
-               linewidth=1.5, label=f"steady mean = {steady.mean():.2f} ms")
-    ax.set_xlabel("Iteration")
-    ax.set_ylabel("Forward latency (ms)")
-    dtype_str = "fp16" if args.half else "fp32"
-    ax.set_title(
-        f"{args.model} @ {args.height}x{args.width} {dtype_str}"
-        f" — per-iteration trace on {device.upper()}"
-    )
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
-    fig.savefig(args.outdir / "latency_trace.png", dpi=150)
-    np.savetxt(args.outdir / "latency_trace.csv", arr, fmt="%.4f",
-               header="latency_ms_per_iter", comments="")
-    print(f"\nwrote: {args.outdir}/latency_trace.png and .csv")
-    if not args.no_show:
-        plt.show()
-
-
-if __name__ == "__main__":
-    main()
-```
-
----
-
-## Run
+### Run (baseline)
 
 ```bash
 # CLIP ViT-L/14 — 224x224 fp16 batch 1
@@ -388,7 +92,7 @@ than YOLOv5x at these sizes). First run also downloads weights:
 
 ---
 
-## What to report
+### What to report (baseline)
 
 After both runs finish, produce a single markdown summary that copies the
 template below verbatim, filling in the captured numbers and the GPU
@@ -411,7 +115,7 @@ Plots: trace_yolo/latency_trace.png, trace_clip/latency_trace.png
 
 ---
 
-## Sanity checks before reporting
+### Sanity checks before reporting
 
 1. **Iter 1 should be a clear outlier.** If iter 1 is similar to iters
    2–200, something is off (maybe you didn't wrap with sync, or the
@@ -428,7 +132,7 @@ Plots: trace_yolo/latency_trace.png, trace_clip/latency_trace.png
 
 ---
 
-## Reference numbers (Apple M3 GPU via MPS, for sanity only)
+### Reference numbers (Apple M3 GPU via MPS, for sanity only)
 
 These are what the original run produced. Your numbers on a discrete
 GPU should be substantially lower — that's the whole point.
@@ -440,7 +144,7 @@ GPU should be substantially lower — that's the whole point.
 
 ---
 
-## Notes / known noise
+### Notes / known noise (baseline)
 
 - **YOLOv5 hub harmless errors.** The yolov5 hubconf runs an internal
   `check_requirements` step that may print pip `ParserSyntaxError` /
@@ -452,3 +156,200 @@ GPU should be substantially lower — that's the whole point.
 - **Don't pip-install a different torch.** If the host already has a
   CUDA-matched torch wheel, leave it alone — installing the generic
   `torch` package can silently downgrade to a CPU-only build.
+
+---
+
+## Part 2 — Optimized protocol (maximum speed)
+
+This section documents the full optimization stack applied after the
+baseline. The goal is minimum latency and maximum FPS — M3 comparability
+is no longer the constraint.
+
+### Additional dependencies
+
+```bash
+pip install --quiet tensorrt torchao
+```
+
+- `tensorrt`: TRT Python bindings. **Version must match** the TRT
+  library on the system — do not let pip pick a different version.
+  Check with `python3 -c "import tensorrt; print(tensorrt.__version__)"`.
+- `torchao`: fp8 dynamic quantization for the PyTorch path.
+  Some `.so` extensions may fail to load on mismatched Python versions
+  (harmless warnings); the fp8 quantization API still works.
+
+> **TRT version lock.** TRT engines are tied to the exact library
+> version that built them. After any `pip install` that touches
+> `tensorrt`, verify the version hasn't changed and rebuild any engines
+> that were already on disk. Engines built with a different minor version
+> will fail to load silently (return `None`) or raise an error.
+
+---
+
+### Optimization stack applied
+
+| Technique | Script flag | Models | Notes |
+|---|---|---|---|
+| `torch.backends.cudnn.benchmark` | `--cudnn-benchmark` | both | Auto-tunes conv algorithms for fixed input size |
+| `torch.compile(mode="default")` | `--compile` | YOLOv5x | `reduce-overhead` (CUDA graphs) breaks YOLOv5 detection head — use `default` |
+| `torch.compile(mode="reduce-overhead")` | `--compile` | CLIP | CUDA graphs work fine for ViT |
+| Channels-last (NHWC) | `--channels-last` | YOLOv5x | Biggest single PyTorch win; ~1.6× on conv-heavy models |
+| fp8 dynamic quantization (torchao) | `--fp8` | CLIP | Requires `--half`; uses `Float8DynamicActivationFloat8WeightConfig` |
+| TensorRT FP16 | `yolo_trt.py` / `clip_trt.py` | both | Build from ONNX; best absolute latency for YOLOv5 |
+| TensorRT FP8 | `clip_trt_fp8.py` | CLIP | FP8+FP16 flags + entropy calibrator; beats torchao fp8 path |
+
+---
+
+### Run (optimized — PyTorch path)
+
+```bash
+# YOLOv5x — fp16 + cudnn.benchmark + torch.compile + channels-last
+python3 yolo_trace.py --iterations 200 --cutoff 20 --half \
+    --cudnn-benchmark --compile --channels-last \
+    --no-show --outdir trace_yolo_opt
+
+# CLIP ViT-L/14 — fp16 + cudnn.benchmark + torch.compile + fp8
+python3 latency_trace.py --iterations 200 --cutoff 20 --half \
+    --cudnn-benchmark --compile --fp8 \
+    --no-show --outdir trace_clip_opt
+```
+
+`--compile` triggers a pre-warmup (5 iters outside the timed loop) to
+absorb compilation time before the 200-iteration trace begins.
+
+---
+
+### Run (optimized — TensorRT path)
+
+#### Build YOLOv5x TRT FP16 engine
+
+`yolov5x.onnx` is included in the repo (opset 18, static shape
+`[1, 3, 384, 640]`). Build once; reuse across runs. Takes ~3–4 min.
+
+```bash
+python3 - <<'EOF'
+import tensorrt as trt, time
+logger = trt.Logger(trt.Logger.WARNING)
+builder = trt.Builder(logger)
+network = builder.create_network(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+parser = trt.OnnxParser(network, logger)
+with open("yolov5x.onnx", "rb") as f:
+    parser.parse(f.read())
+config = builder.create_builder_config()
+config.set_flag(trt.BuilderFlag.FP16)
+config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4*(1024**3))
+serialized = builder.build_serialized_network(network, config)
+with open("yolov5x_fp16.engine", "wb") as f:
+    f.write(serialized)
+print("done")
+EOF
+```
+
+#### Build CLIP TRT FP16 engine (export ONNX + build)
+
+```bash
+python3 clip_trt.py --no-show   # exports clip_vit_l14.onnx, builds clip_vit_l14_fp16.engine
+```
+
+First run exports ONNX (~2 min) then builds the engine (~10 min).
+Subsequent runs with `--skip-build` load the cached engine directly.
+
+#### Build CLIP TRT FP8 engine
+
+Requires the ONNX from the previous step. Uses an entropy calibrator
+with synthetic random data (fine for latency measurement).
+
+```bash
+python3 clip_trt_fp8.py --no-show   # builds clip_vit_l14_fp8.engine
+```
+
+#### Run TRT benchmarks
+
+```bash
+python3 yolo_trt.py --engine yolov5x_fp16.engine --no-show
+python3 clip_trt.py --skip-build --no-show
+python3 clip_trt_fp8.py --skip-build --no-show
+```
+
+---
+
+### Run (pipeline benchmark)
+
+Runs YOLOv5x → CLIP sequentially per frame using both TRT engines,
+reports per-model breakdown, total latency, and effective FPS.
+
+```bash
+python3 pipeline_bench.py \
+    --yolo-engine yolov5x_fp16.engine \
+    --clip-engine clip_vit_l14_fp8.engine \
+    --iterations 200 --cutoff 20
+```
+
+---
+
+### Results — NVIDIA RTX 500 Ada Generation Laptop GPU (CUDA, torch 2.11.0)
+
+#### Per-model latency (steady-state mean, 180 iters after cutoff=20)
+
+**YOLOv5x (384 × 640):**
+
+| Config | Mean | vs baseline |
+|---|---:|---:|
+| Baseline fp32, PyTorch | 37.19 ms | 1.0× |
+| fp16 + compile + cudnn.benchmark | 17.88 ms | 2.1× |
+| fp16 + compile + cudnn.benchmark + channels-last | 11.09 ms | 3.4× |
+| TRT fp16 | 9.26 ms | 4.0× |
+
+**CLIP ViT-L/14 (224 × 224):**
+
+| Config | Mean | vs baseline |
+|---|---:|---:|
+| Baseline fp16, PyTorch | 16.63 ms | 1.0× |
+| fp16 + compile + cudnn.benchmark + fp8 (torchao) | 12.78 ms | 1.3× |
+| TRT fp16 | 14.43 ms | 1.15× |
+| TRT fp8 | 11.15 ms | 1.49× |
+
+#### Full pipeline (YOLOv5x TRT fp16 → CLIP TRT fp8, sequential)
+
+| | YOLOv5x | CLIP | Total |
+|---|---:|---:|---:|
+| Steady min | 9.00 ms | 11.01 ms | 20.02 ms |
+| Steady mean | 9.26 ms | 11.15 ms | 20.41 ms |
+| Steady median | 9.29 ms | 11.17 ms | 20.47 ms |
+| Steady p95 | 9.43 ms | 11.25 ms | 20.69 ms |
+| Steady std | 0.12 ms | 0.07 ms | 0.19 ms |
+
+**Effective FPS: ~49 FPS** (mean), **48.3 FPS** at p95 latency.
+
+---
+
+### Optimization notes and gotchas
+
+- **Channels-last on YOLOv5x.** The detection head (`Detect`) stores 5D
+  `grid` and `anchor_grid` buffers that cannot be converted to the
+  4D-only channels-last format. The script clears them before calling
+  `.to(memory_format=torch.channels_last)` and restores them after.
+  The head re-populates the grid on the first forward pass as normal.
+
+- **torch.compile mode for YOLOv5x.** `reduce-overhead` (CUDA graphs)
+  fails because the detection head conditionally rebuilds its coordinate
+  grid when input shape changes. Use `mode="default"` instead; it still
+  applies kernel fusion without graph capture.
+
+- **TRT FP8 calibration API.** `clip_trt_fp8.py` uses `IInt8EntropyCalibrator2`
+  with random data to provide scale hints. This API is deprecated in
+  TRT 10.1 (superseded by explicit Q/DQ quantization via ModelOpt) but
+  still functional. If TRT prints a deprecation warning, it can be ignored.
+
+- **torch-tensorrt not usable here.** The pip wheel requires
+  `libcudart.so.13` but this system has CUDA 12.8 (`libcudart.so.12`).
+  Build from source against the installed CUDA if needed.
+
+- **TRT engine version lock.** Running `pip install torch-tensorrt`
+  downgraded the TRT Python bindings from 10.16 → 10.15 on this system,
+  invalidating any engines built before that. Always rebuild engines after
+  any pip operation that touches `tensorrt`.
+
+- **TRT dedicated stream.** Pass a non-default `torch.cuda.Stream` to
+  `execute_async_v3`. Using the default stream triggers an extra
+  `cudaStreamSynchronize` call inside TRT and inflates latency slightly.
